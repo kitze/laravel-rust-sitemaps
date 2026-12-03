@@ -1,0 +1,27 @@
+[package]
+name = "laravel-rust-sitemaps"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+license = "MIT"
+authors = ["Kitze <kitze@kitze.io>"]
+repository = "https://github.com/kitze/laravel-rust-sitemaps"
+readme = "README.md"
+description = "XML sitemap generator with Google Image Sitemap support, 50,000-URL / 50 MiB limits, robots.txt responses, and IndexNow submission client for Laravel for Rust."
+keywords = ["laravel", "sitemap", "seo", "indexnow", "robots"]
+categories = ["web-programming", "encoding"]
+
+[dependencies]
+hex = "0.4"
+laravel-rust = { version = "0.1.6", default-features = false }
+serde = { version = "1", features = ["derive"] }
+sha2 = "0.11"
+subtle = "2"
+thiserror = "2"
+tracing = "0.1"
+url = "2.5"
+
+[dev-dependencies]
+roxmltree = "0.21"
+serde_json = "1"
+tokio = { version = "1", features = ["rt", "macros"] }
