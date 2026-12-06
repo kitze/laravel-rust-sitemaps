@@ -185,11 +185,12 @@ pub fn xml_response_with_cache_control(
 /// Serves a **public** XML sitemap backed by `laravel::cache` (when `ttl_secs > 0` and inside an
 /// active Laravel application context).
 ///
-/// - On a conditional `GET`/`HEAD` request whose `If-None-Match` matches the cached `ETag`,
-///   immediately returns `304 Not Modified` without invoking `build` or reading the XML body.
-/// - On a cache hit, returns the cached XML and ETag without re-serializing or re-hashing.
+/// - Stores `(xml, etag)` atomically under a single cache key so conditional `304 Not Modified`
+///   responses can never serve an ETag that diverges from the cached XML body.
+/// - On a cache hit, returns `304 Not Modified` or `200 OK` without invoking `build` or
+///   re-hashing.
 /// - On a cache miss (or when caching is disabled), runs `build` once and caches `(xml, etag)`
-///   plus the lightweight `etag` key for `ttl_secs`.
+///   for `ttl_secs`.
 pub async fn cached_xml_response<F, Fut>(
     cache_key: &str,
     request: &Request,
@@ -202,28 +203,17 @@ where
 {
     let cache_control = format_public_cache_control(ttl_secs);
     let use_cache = ttl_secs > 0 && Context::current().is_some();
-    let etag_key = format!("sitemaps:etag:{cache_key}");
     let xml_key = format!("sitemaps:xml:{cache_key}");
 
-    if use_cache {
-        if let Ok(Some(cached_etag)) = cache::get::<String>(&etag_key).await
-            && if_none_match_matches(request, &cached_etag)
-        {
-            return Ok(Response::new(())
-                .with_status(StatusCode::NOT_MODIFIED)
-                .with_header("etag", cached_etag)
-                .with_header("cache-control", cache_control)
-                .with_header("x-content-type-options", "nosniff"));
-        }
-
-        if let Ok(Some(entry)) = cache::get::<CachedSitemapXml>(&xml_key).await {
-            return Ok(xml_response_with_etag(
-                entry.xml,
-                entry.etag,
-                request,
-                &cache_control,
-            ));
-        }
+    if use_cache
+        && let Ok(Some(entry)) = cache::get::<CachedSitemapXml>(&xml_key).await
+    {
+        return Ok(xml_response_with_etag(
+            entry.xml,
+            entry.etag,
+            request,
+            &cache_control,
+        ));
     }
 
     let xml = build().await?;
@@ -237,8 +227,6 @@ where
         };
         if let Err(err) = cache::put(&xml_key, entry, ttl).await {
             tracing::warn!(cache_key = %xml_key, error = %err, "Failed to cache sitemap XML");
-        } else if let Err(err) = cache::put(&etag_key, etag.clone(), ttl).await {
-            tracing::warn!(cache_key = %etag_key, error = %err, "Failed to cache sitemap ETag");
         }
     }
 

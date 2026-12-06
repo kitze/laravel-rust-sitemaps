@@ -793,3 +793,68 @@ async fn indexnow_validates_https_endpoint_credentials_batches_and_partial_failu
 
     Ok(())
 }
+
+#[test]
+fn image_host_allowlist_honors_default_ports_and_scheme_and_lastmod_enforces_xsd_tz_range() {
+    let mut builder = SitemapBuilder::new("https://acme.test").unwrap();
+    builder.allow_image_host("cdn.acme.test:443");
+    builder.allow_image_host("media.acme.org");
+
+    // Explicit default port `:443` matches normalized HTTPS URLs.
+    builder
+        .add(
+            SitemapUrl::new("/ok-port")
+                .image(SitemapImage::new("https://cdn.acme.test:443/a.png"))
+                .image(SitemapImage::new("https://cdn.acme.test/b.png")),
+        )
+        .expect("explicit :443 allowlist entry must match HTTPS URLs");
+
+    // Bare host allowlist must not admit plaintext http:// or arbitrary ports for an https:// site.
+    assert!(matches!(
+        builder.add(
+            SitemapUrl::new("/bad-scheme")
+                .image(SitemapImage::new("http://media.acme.org/a.png"))
+        ),
+        Err(SitemapError::InvalidUrl(_))
+    ));
+    assert!(matches!(
+        builder.add(
+            SitemapUrl::new("/bad-port")
+                .image(SitemapImage::new("https://media.acme.org:8443/a.png"))
+        ),
+        Err(SitemapError::InvalidUrl(_))
+    ));
+
+    // xsd:dateTime timezone offsets must stay within -14:00..=+14:00.
+    assert!(validate_lastmod("2026-01-01T12:00:00+14:00").is_ok());
+    assert!(validate_lastmod("2026-01-01T12:00:00-14:00").is_ok());
+    assert!(matches!(
+        validate_lastmod("2026-01-01T12:00:00+14:01"),
+        Err(SitemapError::InvalidLastmod(_))
+    ));
+    assert!(matches!(
+        validate_lastmod("2026-01-01T12:00:00+23:59"),
+        Err(SitemapError::InvalidLastmod(_))
+    ));
+}
+
+#[tokio::test]
+async fn indexnow_submit_returns_transport_error_outside_laravel_app_context() {
+    let mut cfg = SitemapConfig::default();
+    cfg.base_url = "https://acme.test".to_owned();
+    cfg.indexnow_key = Some(TEST_INDEXNOW_KEY.to_owned());
+    let client = IndexNowClient::new(cfg);
+
+    let err = client
+        .submit_urls(&["https://acme.test/posts/hello"])
+        .await
+        .expect_err("must return Err rather than panicking outside Laravel context");
+    assert!(matches!(
+        err,
+        SitemapError::IndexNowTransport {
+            submitted_urls: 0,
+            failed_batch: 0,
+            ..
+        }
+    ));
+}

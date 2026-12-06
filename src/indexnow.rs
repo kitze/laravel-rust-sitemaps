@@ -1,5 +1,6 @@
 use std::fmt;
 
+use laravel::context::Context;
 use laravel::http::{Response, StatusCode, client};
 use laravel::time::ToSpan;
 use serde::Serialize;
@@ -133,6 +134,15 @@ impl IndexNowClient {
             validated.push(validate_same_origin_url(&base, &expected_host, raw.as_ref())?);
         }
 
+        if Context::current().is_none() {
+            return Err(SitemapError::IndexNowTransport {
+                message: "no active Laravel application context for outbound HTTP client"
+                    .to_owned(),
+                submitted_urls: 0,
+                failed_batch: 0,
+            });
+        }
+
         let mut statuses = Vec::new();
         let mut submitted_urls: usize = 0;
 
@@ -144,6 +154,8 @@ impl IndexNowClient {
                 url_list: batch,
             };
 
+            // Use `.stream()` so we only read response status and headers without buffering an
+            // arbitrarily large remote response body into memory.
             let response = client::post(endpoint.as_str())
                 .accept_json()
                 .timeout(INDEXNOW_REQUEST_TIMEOUT_SECS.seconds())
@@ -151,6 +163,7 @@ impl IndexNowClient {
                     transport.redirect(client::reqwest::redirect::Policy::none())
                 })
                 .json(&payload)
+                .stream()
                 .await
                 .map_err(|_| {
                     tracing::warn!(

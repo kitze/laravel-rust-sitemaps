@@ -294,12 +294,15 @@ fn resolve_and_validate_image_url(
     } else if let Some(host) = resolved.host_str() {
         let lower_host = host.to_ascii_lowercase();
         let host_with_port = resolved
-            .port()
+            .port_or_known_default()
             .map(|p| format!("{lower_host}:{p}"));
-        allowed_image_hosts.contains(&lower_host)
-            || host_with_port
-                .as_ref()
-                .is_some_and(|hp| allowed_image_hosts.contains(hp))
+        let bare_host_allowed = resolved.scheme() == base_url.scheme()
+            && resolved.port().is_none()
+            && allowed_image_hosts.contains(&lower_host);
+        let explicit_port_allowed = host_with_port
+            .as_ref()
+            .is_some_and(|hp| allowed_image_hosts.contains(hp));
+        bare_host_allowed || explicit_port_allowed
     } else {
         false
     };
@@ -427,9 +430,9 @@ pub fn validate_lastmod(raw: &str) -> Result<String, SitemapError> {
             let tz_m = parse_digits(&[*m1, *m2]).ok_or_else(|| {
                 SitemapError::InvalidLastmod("invalid timezone minute".to_owned())
             })?;
-            if tz_h > 23 || tz_m > 59 {
+            if tz_h > 14 || tz_m > 59 || (tz_h == 14 && tz_m != 0) {
                 return Err(SitemapError::InvalidLastmod(
-                    "timezone offset out of range".to_owned(),
+                    "timezone offset out of range (-14:00..=+14:00)".to_owned(),
                 ));
             }
         }
