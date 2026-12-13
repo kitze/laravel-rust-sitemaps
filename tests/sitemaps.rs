@@ -8,13 +8,13 @@ use laravel::http::{Method, Request, Response, client};
 use laravel::routing::Params;
 use laravel::testing::prelude::*;
 use laravel_rust_sitemaps::{
-    ChangeFreq, IndexNowClient, MAX_IMAGE_METADATA_BYTES, MAX_IMAGES_PER_URL, MAX_SITEMAP_BYTES,
-    MAX_URL_LENGTH, MAX_URLS_PER_INDEXNOW_BATCH, MAX_URLS_PER_SITEMAP, SitemapBuilder,
-    SitemapConfig, SitemapError, SitemapImage, SitemapIndexBuilder, SitemapIndexEntry, SitemapUrl,
-    SitemapsServiceProvider, cached_xml_response, escape_xml, if_none_match_matches,
-    private_xml_response, public_xml_response, robots_txt_response, split_into_chunks,
-    try_robots_txt_response, validate_base_url, validate_indexnow_key, validate_lastmod,
-    xml_response,
+    ChangeFreq, IndexNowClient, MAX_IMAGE_METADATA_BYTES, MAX_IMAGES_PER_URL, MAX_ROBOTS_TXT_BYTES,
+    MAX_SITEMAP_BYTES, MAX_URL_LENGTH, MAX_URLS_PER_INDEXNOW_BATCH, MAX_URLS_PER_SITEMAP,
+    SitemapBuilder, SitemapConfig, SitemapError, SitemapImage, SitemapIndexBuilder,
+    SitemapIndexEntry, SitemapUrl, SitemapsServiceProvider, cached_xml_response, escape_xml,
+    if_none_match_matches, private_xml_response, public_xml_response, robots_txt_response,
+    split_into_chunks, try_robots_txt_response, validate_base_url, validate_indexnow_key,
+    validate_lastmod, xml_response,
 };
 use serde_json::Value;
 
@@ -119,10 +119,10 @@ fn configure_app_with_counter(build_counter: Arc<AtomicUsize>) -> ApplicationBui
                         )?)
                     },
                 );
-                // Parameterized wildcard key route: key_file_response MUST validate requested key
-                // in constant time and return 404 on mismatch!
+                // Root-level verification route matching `IndexNowClient::key_location()` (`/{key}.txt`).
+                // `key_file_response` validates the requested key in constant time and 404s mismatches.
                 route.get(
-                    "/keys/{file}",
+                    "/{file}",
                     async |indexnow: Inject<IndexNowClient>,
                            file: Params<String>|
                            -> laravel::Result<Response> {
@@ -313,14 +313,23 @@ fn rejects_backslash_bypasses_cross_origin_userinfo_fragments_bad_base_and_bad_l
         );
     }
 
-    // Lowercase t/z normalized to uppercase T/Z.
+    // Lowercase t/z normalized to uppercase T/Z; minute-precision timestamps gain `:00` seconds
+    // for sitemaps.org 0.9 xsd:dateTime schema compliance.
     assert_eq!(
         validate_lastmod("2026-12-03t21:45:09z").unwrap(),
         "2026-12-03T21:45:09Z"
     );
     assert_eq!(
         validate_lastmod("2026-12-03t21:45-05:00").unwrap(),
-        "2026-12-03T21:45-05:00"
+        "2026-12-03T21:45:00-05:00"
+    );
+    assert_eq!(
+        validate_lastmod("2026-12-03t21:45z").unwrap(),
+        "2026-12-03T21:45:00Z"
+    );
+    assert_eq!(
+        validate_lastmod("2026-12-03T21:45+02:00").unwrap(),
+        "2026-12-03T21:45:00+02:00"
     );
     assert_eq!(validate_lastmod("2024-02-29").unwrap(), "2024-02-29");
     assert_eq!(
@@ -402,18 +411,18 @@ fn enforces_url_image_metadata_50mib_and_chunk_size_limits() {
     assert_eq!(chunks[1].len(), 50_000);
     assert_eq!(chunks[2].len(), 20_005);
 
-    // 4. Exact 50 MiB (52,428,800 bytes) uncompressed XML limit enforced in build().
-    // 27,000 entries x ~2,000 bytes each = ~54 MB > 52,428,800 bytes (while well under 50,000 count!).
+    // 4. Exact 50 MiB (52,428,800 bytes) uncompressed XML limit enforced incrementally in add()
+    // so oversized builders fail immediately without buffering unbounded entries in memory.
     let mut huge_builder = SitemapBuilder::new("https://acme.test").unwrap();
     let long_seg = "p".repeat(1950);
+    let mut rejected = None;
     for i in 0..27_000 {
-        huge_builder
-            .add(SitemapUrl::new(format!("/{long_seg}/{i}")))
-            .unwrap();
+        if let Err(err) = huge_builder.add(SitemapUrl::new(format!("/{long_seg}/{i}"))) {
+            rejected = Some(err);
+            break;
+        }
     }
-    let too_large = huge_builder
-        .build()
-        .expect_err("document exceeding 50 MiB must return DocumentTooLarge");
+    let too_large = rejected.expect("adding entries past 50 MiB must return DocumentTooLarge");
     assert!(matches!(
         too_large,
         SitemapError::DocumentTooLarge {
@@ -421,6 +430,9 @@ fn enforces_url_image_metadata_50mib_and_chunk_size_limits() {
             ..
         }
     ));
+    // All previously accepted entries remain valid and under 50 MiB.
+    let built_under_cap = huge_builder.build().expect("accepted entries fit in 50 MiB");
+    assert!(built_under_cap.len() <= MAX_SITEMAP_BYTES);
 
     // Build valid <sitemapindex> and parse with roxmltree.
     let mut index = SitemapIndexBuilder::new("https://acme.test").unwrap();
@@ -575,15 +587,15 @@ async fn serves_public_private_cached_xml_rfc9110_304_robots_and_constant_time_k
         "User-agent: *\nAllow: /public\nDisallow: /admin\nDisallow: /private\n\nSitemap: https://acme.test/sitemap.xml\n"
     );
 
-    // IndexNow key file: exact match returns 200 + key; mismatch returns 404!
-    let key_ok = app.get(format!("/keys/{TEST_INDEXNOW_KEY}.txt")).await;
+    // IndexNow key file at root `/{key}.txt`: exact match returns 200 + key; mismatch returns 404!
+    let key_ok = app.get(format!("/{TEST_INDEXNOW_KEY}.txt")).await;
     key_ok
         .assert_ok()
         .assert_header("content-type", "text/plain; charset=utf-8")
         .assert_header("x-content-type-options", "nosniff");
     assert_eq!(key_ok.text(), TEST_INDEXNOW_KEY);
 
-    let key_wrong = app.get("/keys/wrong-key-attempt.txt").await;
+    let key_wrong = app.get("/wrong-key-attempt.txt").await;
     key_wrong
         .assert_status(404)
         .assert_header("cache-control", "no-store")
@@ -699,7 +711,7 @@ async fn indexnow_validates_https_endpoint_credentials_batches_and_partial_failu
     assert_eq!(result.batches, 2);
     assert_eq!(result.statuses, vec![202, 202]);
 
-    {
+    let advertised_key_location = {
         let batches = captured_batches.lock().unwrap();
         assert_eq!(batches.len(), 2);
         assert_eq!(batches[0]["host"], "acme.test");
@@ -713,7 +725,34 @@ async fn indexnow_validates_https_endpoint_credentials_batches_and_partial_failu
             MAX_URLS_PER_INDEXNOW_BATCH
         );
         assert_eq!(batches[1]["urlList"].as_array().unwrap().len(), 5);
-    }
+        batches[0]["keyLocation"].as_str().unwrap().to_owned()
+    };
+
+    // Request the exact `keyLocation` path advertised to IndexNow against the live app fixture.
+    let key_path = advertised_key_location
+        .strip_prefix("https://acme.test")
+        .expect("same-origin keyLocation");
+    let served_key = app.get(key_path).await;
+    served_key
+        .assert_ok()
+        .assert_header("content-type", "text/plain; charset=utf-8");
+    assert_eq!(served_key.text(), TEST_INDEXNOW_KEY);
+
+    // Multi-batch invalid URL in the final batch must still prevent ANY HTTP request.
+    captured_batches.lock().unwrap().clear();
+    let mut bad_multi_batch: Vec<String> = (0..MAX_URLS_PER_INDEXNOW_BATCH)
+        .map(|i| format!("https://acme.test/valid/{i}"))
+        .collect();
+    bad_multi_batch.push("https://evil.test/late-invalid".to_owned());
+    let late_err = indexnow
+        .submit_urls(&bad_multi_batch)
+        .await
+        .expect_err("invalid URL in second batch must prevent all HTTP submissions");
+    assert!(matches!(late_err, SitemapError::HostMismatch { .. }));
+    assert!(
+        captured_batches.lock().unwrap().is_empty(),
+        "no HTTP requests may be transmitted when final batch has an invalid URL"
+    );
 
     drop(fake);
 
@@ -857,4 +896,203 @@ async fn indexnow_submit_returns_transport_error_outside_laravel_app_context() {
             ..
         }
     ));
+}
+
+#[test]
+fn empty_builders_fail_schema_check_and_idna_image_hosts_normalize_consistently() {
+    let empty_urlset = SitemapBuilder::new("https://acme.test").unwrap();
+    assert!(matches!(
+        empty_urlset.build(),
+        Err(SitemapError::InvalidInput(_))
+    ));
+
+    let empty_index = SitemapIndexBuilder::new("https://acme.test").unwrap();
+    assert!(matches!(
+        empty_index.build(),
+        Err(SitemapError::InvalidInput(_))
+    ));
+
+    // Minute-precision lastmod normalizes in SitemapIndexBuilder as well.
+    let mut idx = SitemapIndexBuilder::new("https://acme.test").unwrap();
+    idx.add(SitemapIndexEntry::new("/s1.xml").lastmod("2026-12-03T10:15Z"))
+        .unwrap();
+    let idx_xml = idx.build().unwrap();
+    assert!(idx_xml.contains("<lastmod>2026-12-03T10:15:00Z</lastmod>"));
+
+    // Internationalized Unicode CDN hostnames match normalized IDNA image URLs via both config
+    // and programmatic `allow_image_host`, including explicit ports.
+    let mut cfg = SitemapConfig::default();
+    cfg.base_url = "https://acme.test".to_owned();
+    cfg.allowed_image_hosts = "bücher.example,bücher.example:8443".to_owned();
+    let mut from_cfg = SitemapBuilder::from_config(&cfg).unwrap();
+    from_cfg
+        .add(
+            SitemapUrl::new("/books")
+                .image(SitemapImage::new("https://bücher.example/cover.png"))
+                .image(SitemapImage::new("https://xn--bcher-kva.example/back.png"))
+                .image(SitemapImage::new("https://bücher.example:8443/hi-res.png")),
+        )
+        .expect("Unicode and ASCII IDNA image hosts must match identically");
+
+    let mut prog = SitemapBuilder::new("https://acme.test").unwrap();
+    prog.allow_image_host("bücher.example");
+    prog.add(
+        SitemapUrl::new("/books")
+            .image(SitemapImage::new("https://xn--bcher-kva.example/cover.png")),
+    )
+    .expect("allow_image_host must normalize Unicode domains via IDNA");
+}
+
+#[test]
+fn robots_txt_requires_leading_slash_and_enforces_500kib_crawler_limit() {
+    // RFC 9309 §2.2.2: non-empty path rules must start with '/'.
+    for bad in ["products", "images/*", "https://acme.test/archive", "admin/"] {
+        assert!(
+            matches!(
+                try_robots_txt_response(&[bad], &[], None, 600),
+                Err(SitemapError::InvalidInput(_))
+            ),
+            "expected InvalidInput for Allow rule without leading '/': {bad}"
+        );
+        assert!(
+            matches!(
+                try_robots_txt_response(&[], &[bad], None, 600),
+                Err(SitemapError::InvalidInput(_))
+            ),
+            "expected InvalidInput for Disallow rule without leading '/': {bad}"
+        );
+    }
+
+    // Valid RFC 9309 path patterns with wildcards and end-anchors are accepted.
+    assert!(
+        try_robots_txt_response(
+            &["/", "/products/", "/images/*", "/archive$"],
+            &["/private/*"],
+            Some("https://acme.test/sitemap.xml"),
+            600,
+        )
+        .is_ok()
+    );
+
+    // Exact 500 KiB boundary succeeds; 500 KiB + 1 byte fails.
+    let header_len = "User-agent: *\n".len();
+    let line_prefix = "Disallow: /".len();
+    let line_suffix = "\n".len();
+    let payload_for_exact = MAX_ROBOTS_TXT_BYTES - header_len - line_prefix - line_suffix;
+    let exact_rule = format!("/{}", "a".repeat(payload_for_exact));
+    assert!(try_robots_txt_response(&[], &[exact_rule.as_str()], None, 600).is_ok());
+
+    let over_by_one = format!("/{}", "a".repeat(payload_for_exact + 1));
+    assert!(matches!(
+        try_robots_txt_response(&[], &[over_by_one.as_str()], None, 600),
+        Err(SitemapError::InvalidInput(_))
+    ));
+
+    // Multibyte UTF-8 rules are counted in UTF-8 bytes, not char count.
+    let multibyte_rule = format!("/{}", "é".repeat(payload_for_exact / 2 + 1));
+    assert!(matches!(
+        try_robots_txt_response(&[], &[multibyte_rule.as_str()], None, 600),
+        Err(SitemapError::InvalidInput(_))
+    ));
+
+    // Sitemap line pushing the total past 500 KiB is also rejected.
+    let almost_full = format!("/{}", "a".repeat(payload_for_exact - 5));
+    assert!(matches!(
+        try_robots_txt_response(
+            &[],
+            &[almost_full.as_str()],
+            Some("https://acme.test/sitemap.xml"),
+            600,
+        ),
+        Err(SitemapError::InvalidInput(_))
+    ));
+}
+
+#[tokio::test]
+async fn cached_xml_response_single_flight_and_remaining_max_age_work() -> laravel::Result<()> {
+    let build_count = Arc::new(AtomicUsize::new(0));
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+
+    let c_route = Arc::clone(&build_count);
+    let entered_route = Arc::clone(&entered);
+    let release_route = Arc::clone(&release);
+
+    let app = Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs([
+            ("APP_URL", "https://acme.test"),
+            ("CACHE_STORE", "memory"),
+            ("SITEMAPS_CACHE_TTL_SECS", "3600"),
+        ])
+        .with_providers(|providers| {
+            providers.add(SitemapsServiceProvider);
+        })
+        .with_routing(move |routing, _| {
+            let c = Arc::clone(&c_route);
+            let entered = Arc::clone(&entered_route);
+            let release = Arc::clone(&release_route);
+            routing.routes(move |route| {
+                route.get(
+                    "/single-flight.xml",
+                    move |cfg: Section<SitemapConfig>, request: Request| {
+                        let c = Arc::clone(&c);
+                        let entered = Arc::clone(&entered);
+                        let release = Arc::clone(&release);
+                        async move {
+                            let ttl = cfg.cache_ttl_secs;
+                            let resp = cached_xml_response("sf-key", &request, ttl, || async move {
+                                c.fetch_add(1, Ordering::SeqCst);
+                                entered.notify_one();
+                                release.notified().await;
+                                let mut builder = SitemapBuilder::from_config(&cfg)?;
+                                builder.add(SitemapUrl::new("/sf"))?;
+                                builder.build()
+                            })
+                            .await?;
+                            Ok::<Response, laravel::Error>(resp)
+                        }
+                    },
+                );
+            });
+        })
+        .create();
+
+    app.boot().await?;
+    app.freeze_second();
+
+    // Fire two concurrent cold-cache requests; second waits on single-flight lock while first builds.
+    let f1 = async { app.get("/single-flight.xml").await };
+    let f2 = async {
+        entered.notified().await;
+        let req2 = async { app.get("/single-flight.xml").await };
+        tokio::pin!(req2);
+        // Give req2 time to enter the lock wait before releasing req1.
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(60), &mut req2).await;
+        release.notify_waiters();
+        req2.await
+    };
+    let (r1, r2) = tokio::join!(f1, f2);
+    r1.assert_ok();
+    r2.assert_ok();
+    assert_eq!(
+        build_count.load(Ordering::SeqCst),
+        1,
+        "concurrent cold-cache misses must execute builder exactly once"
+    );
+    assert_eq!(r1.text(), r2.text());
+    assert_eq!(r1.header("etag"), r2.header("etag"));
+
+    // Controlled-clock check: advance clock by 3,599 seconds so only 1 second remains on cache hit.
+    app.travel(laravel::time::ToSpan::seconds(3599));
+    let hit = app.get("/single-flight.xml").await;
+    hit.assert_ok();
+    assert_eq!(
+        hit.header("cache-control"),
+        Some("public, max-age=1"),
+        "cache hit must expose remaining lifetime rather than renewing full TTL"
+    );
+    assert_eq!(build_count.load(Ordering::SeqCst), 1);
+
+    Ok(())
 }

@@ -20,9 +20,9 @@ pub use crate::config::{
 pub use crate::error::SitemapError;
 pub use crate::indexnow::{IndexNowClient, IndexNowResult, MAX_URLS_PER_INDEXNOW_BATCH};
 pub use crate::response::{
-    cached_xml_response, compute_etag, if_none_match_matches, private_xml_response,
-    public_xml_response, robots_txt_response, try_robots_txt_response, xml_response,
-    xml_response_with_cache_control,
+    MAX_ROBOTS_TXT_BYTES, cached_xml_response, compute_etag, if_none_match_matches,
+    private_xml_response, public_xml_response, robots_txt_response, try_robots_txt_response,
+    xml_response, xml_response_with_cache_control,
 };
 pub use crate::xml::{
     ChangeFreq, MAX_IMAGE_METADATA_BYTES, MAX_IMAGES_PER_URL, MAX_SITEMAP_BYTES, MAX_URL_LENGTH,

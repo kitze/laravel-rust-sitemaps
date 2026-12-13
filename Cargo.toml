@@ -1,6 +1,6 @@
 [package]
 name = "laravel-rust-sitemaps"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2024"
 rust-version = "1.99"
 license = "MIT"
@@ -13,6 +13,7 @@ categories = ["web-programming", "encoding"]
 
 [dependencies]
 hex = "0.4"
+httpdate = "1"
 laravel-rust = { version = "0.3.0", default-features = false }
 serde = { version = "1", features = ["derive"] }
 sha2 = "0.11"
@@ -24,4 +25,4 @@ url = "2.5"
 [dev-dependencies]
 roxmltree = "0.21"
 serde_json = "1"
-tokio = { version = "1", features = ["rt", "macros"] }
+tokio = { version = "1", features = ["rt", "macros", "sync", "time"] }

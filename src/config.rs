@@ -2,7 +2,7 @@ use std::fmt;
 
 use laravel::config::Section;
 use laravel::context::Context;
-use url::Url;
+use url::{Host, Url};
 
 use crate::error::SitemapError;
 
@@ -261,8 +261,59 @@ impl SitemapConfig {
     pub fn parsed_allowed_image_hosts(&self) -> Vec<String> {
         self.allowed_image_hosts
             .split(',')
-            .map(|h| h.trim().to_ascii_lowercase())
-            .filter(|h| !h.is_empty())
+            .filter_map(normalize_image_host)
             .collect()
+    }
+}
+
+/// Normalizes an image allowlist host entry (`host`, `host:port`, `[ipv6]`, or `[ipv6]:port`)
+/// using `url::Host::parse` so internationalized domain names match `url::Url`'s IDNA ASCII form.
+pub(crate) fn normalize_image_host(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '/' | '\\' | '?' | '#'))
+    {
+        return None;
+    }
+
+    let (host_part, port_part) = if let Some(rest) = trimmed.strip_prefix('[') {
+        let close_idx = rest.find(']')?;
+        let bracketed = &trimmed[..=close_idx + 1];
+        let after = &rest[close_idx + 1..];
+        let port = if after.is_empty() {
+            None
+        } else {
+            let port_str = after.strip_prefix(':')?;
+            if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            Some(port_str.parse::<u16>().ok()?)
+        };
+        (bracketed, port)
+    } else if let Some((h, port_str)) = trimmed.rsplit_once(':') {
+        if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let port = port_str.parse::<u16>().ok()?;
+        (h, Some(port))
+    } else {
+        (trimmed, None)
+    };
+
+    if host_part.is_empty() {
+        return None;
+    }
+
+    let normalized_host = match Host::parse(host_part).ok()? {
+        Host::Domain(domain) => domain.to_ascii_lowercase(),
+        Host::Ipv4(ip) => ip.to_string(),
+        Host::Ipv6(ip) => format!("[{ip}]"),
+    };
+
+    match port_part {
+        Some(port) => Some(format!("{normalized_host}:{port}")),
+        None => Some(normalized_host),
     }
 }

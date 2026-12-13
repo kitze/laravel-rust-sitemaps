@@ -1,4 +1,5 @@
 use std::fmt;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use laravel::context::Context;
 use laravel::http::{Response, StatusCode, client};
@@ -128,10 +129,10 @@ impl IndexNowClient {
         let expected_host = host_with_optional_port(&base)?;
         let key_location = build_key_location(&base, key)?;
 
-        // Validate every URL upfront before transmitting any batch.
-        let mut validated = Vec::with_capacity(urls.len());
+        // Pass 1: validate every URL upfront without accumulating owned normalized strings,
+        // preserving atomic validate-before-transmit guarantees with O(1) validation memory.
         for raw in urls {
-            validated.push(validate_same_origin_url(&base, &expected_host, raw.as_ref())?);
+            let _ = validate_same_origin_url(&base, &expected_host, raw.as_ref())?;
         }
 
         if Context::current().is_none() {
@@ -146,12 +147,17 @@ impl IndexNowClient {
         let mut statuses = Vec::new();
         let mut submitted_urls: usize = 0;
 
-        for (batch_idx, batch) in validated.chunks(MAX_URLS_PER_INDEXNOW_BATCH).enumerate() {
+        // Pass 2: normalize and transmit one bounded batch (<= 10,000 URLs) at a time.
+        for (batch_idx, chunk) in urls.chunks(MAX_URLS_PER_INDEXNOW_BATCH).enumerate() {
+            let mut batch = Vec::with_capacity(chunk.len());
+            for raw in chunk {
+                batch.push(validate_same_origin_url(&base, &expected_host, raw.as_ref())?);
+            }
             let payload = IndexNowPayload {
                 host: &expected_host,
                 key,
                 key_location: &key_location,
-                url_list: batch,
+                url_list: &batch,
             };
 
             // Use `.stream()` so we only read response status and headers without buffering an
@@ -198,9 +204,10 @@ impl IndexNowClient {
             );
 
             if status == 429 {
+                let now = current_system_time();
                 let retry_after_secs = response
                     .header("retry-after")
-                    .and_then(|v| v.trim().parse::<u64>().ok());
+                    .and_then(|v| parse_retry_after(v, now));
                 return Err(SitemapError::IndexNowRateLimited {
                     retry_after_secs,
                     submitted_urls,
@@ -311,4 +318,69 @@ fn validate_same_origin_url(
     }
 
     Ok(final_str)
+}
+
+fn current_system_time() -> SystemTime {
+    if Context::current().is_some() {
+        let ts = laravel::now().timestamp();
+        let secs = ts.as_second();
+        let subsec_nanos = ts.subsec_nanosecond();
+        if secs >= 0 {
+            return UNIX_EPOCH
+                + Duration::new(secs as u64, u32::try_from(subsec_nanos).unwrap_or(0));
+        }
+    }
+    SystemTime::now()
+}
+
+fn parse_retry_after(raw: &str, now: SystemTime) -> Option<u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(seconds) = trimmed.parse::<u64>() {
+        return Some(seconds);
+    }
+    let target = httpdate::parse_http_date(trimmed).ok()?;
+    match target.duration_since(now) {
+        Ok(remaining) => {
+            let secs = remaining.as_secs();
+            if remaining.subsec_nanos() > 0 {
+                Some(secs.saturating_add(1))
+            } else {
+                Some(secs)
+            }
+        }
+        Err(_) => Some(0),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_numeric_and_http_date_retry_after_values() {
+        let base = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        assert_eq!(parse_retry_after("120", base), Some(120));
+        assert_eq!(parse_retry_after(" 0 ", base), Some(0));
+
+        // Future HTTP-date (exactly +90 seconds).
+        let future = httpdate::fmt_http_date(base + Duration::from_secs(90));
+        assert_eq!(parse_retry_after(&future, base), Some(90));
+
+        // Fractional remaining seconds round up.
+        let future_with_frac = base + Duration::from_millis(500);
+        let future_target = httpdate::fmt_http_date(base + Duration::from_secs(10));
+        assert_eq!(parse_retry_after(&future_target, future_with_frac), Some(10));
+
+        // Past HTTP-date clamps to 0.
+        let past = httpdate::fmt_http_date(base - Duration::from_secs(30));
+        assert_eq!(parse_retry_after(&past, base), Some(0));
+
+        // Malformed values return None.
+        assert_eq!(parse_retry_after("", base), None);
+        assert_eq!(parse_retry_after("not-a-date", base), None);
+        assert_eq!(parse_retry_after("-5", base), None);
+    }
 }

@@ -12,11 +12,20 @@ use url::Url;
 use crate::error::SitemapError;
 
 const PRIVATE_CACHE_CONTROL: &str = "private, no-store";
+const SINGLE_FLIGHT_LOCK_TTL_SECS: u64 = 60;
+const SINGLE_FLIGHT_LOCK_WAIT_SECS: u64 = 15;
+const SINGLE_FLIGHT_POLL_INTERVAL_MS: u64 = 25;
+
+/// Maximum serialized UTF-8 byte length of a generated `robots.txt` file (500 KiB = 512,000 bytes),
+/// matching Google's crawler processing limit.
+pub const MAX_ROBOTS_TXT_BYTES: usize = 500 * 1024;
 
 #[derive(Serialize, Deserialize)]
 struct CachedSitemapXml {
     xml: String,
     etag: String,
+    #[serde(default)]
+    expires_at_unix: Option<i64>,
 }
 
 /// Computes a deterministic strong quoted SHA-256 ETag (`"<32-hex>"`).
@@ -41,31 +50,49 @@ pub fn if_none_match_matches(request: &Request, etag: &str) -> bool {
         return false;
     }
 
-    let header_values: Vec<&str> = request
+    let header_values: Vec<&[u8]> = request
         .headers()
         .get_all(header::IF_NONE_MATCH)
         .iter()
-        .filter_map(|v| v.to_str().ok())
+        .map(|v| v.as_bytes())
         .collect();
 
-    etag_headers_match(&header_values, etag)
+    etag_headers_match_bytes(&header_values, etag.as_bytes())
 }
 
-fn etag_headers_match(header_values: &[&str], etag: &str) -> bool {
+fn trim_http_ows(mut bytes: &[u8]) -> &[u8] {
+    while let Some(&first) = bytes.first() {
+        if first == b' ' || first == b'\t' {
+            bytes = &bytes[1..];
+        } else {
+            break;
+        }
+    }
+    while let Some(&last) = bytes.last() {
+        if last == b' ' || last == b'\t' {
+            bytes = &bytes[..bytes.len() - 1];
+        } else {
+            break;
+        }
+    }
+    bytes
+}
+
+fn etag_headers_match_bytes(header_values: &[&[u8]], etag: &[u8]) -> bool {
     if header_values.is_empty() {
         return false;
     }
-    let Some(target_opaque) = parse_opaque_entity_tag(etag.trim()) else {
+    let Some(target_opaque) = parse_opaque_entity_tag_bytes(etag) else {
         return false;
     };
 
-    if header_values.len() == 1 && header_values[0].trim() == "*" {
+    if header_values.len() == 1 && trim_http_ows(header_values[0]) == b"*" {
         return true;
     }
 
     for value in header_values {
-        for candidate in split_entity_tag_list(value) {
-            if let Some(opaque) = parse_opaque_entity_tag(candidate)
+        for candidate in split_entity_tag_list_bytes(value) {
+            if let Some(opaque) = parse_opaque_entity_tag_bytes(candidate)
                 && opaque == target_opaque
             {
                 return true;
@@ -76,27 +103,28 @@ fn etag_headers_match(header_values: &[&str], etag: &str) -> bool {
     false
 }
 
-fn parse_opaque_entity_tag(raw: &str) -> Option<&str> {
-    let trimmed = raw.trim();
+fn parse_opaque_entity_tag_bytes(raw: &[u8]) -> Option<&[u8]> {
+    let trimmed = trim_http_ows(raw);
     // Case-sensitive weak prefix per RFC 9110 §8.8.3 (`%s"W/"`).
-    let opaque = trimmed.strip_prefix("W/").unwrap_or(trimmed);
-    let inner = opaque.strip_prefix('"')?.strip_suffix('"')?;
-    if inner.bytes().any(|b| b == b'"' || b < 0x21 || b == 0x7F) {
+    let opaque = trimmed.strip_prefix(b"W/").unwrap_or(trimmed);
+    let inner = opaque.strip_prefix(b"\"")?.strip_suffix(b"\"")?;
+    // RFC 9110 §8.8.3 etagc = %x21 / %x23-7E / obs-text (%x80-FF)
+    if inner.iter().any(|&b| b == b'"' || b < 0x21 || b == 0x7F) {
         return None;
     }
     Some(opaque)
 }
 
-fn split_entity_tag_list(input: &str) -> Vec<&str> {
+fn split_entity_tag_list_bytes(input: &[u8]) -> Vec<&[u8]> {
     let mut parts = Vec::new();
     let mut in_quotes = false;
     let mut start = 0;
 
-    for (idx, b) in input.bytes().enumerate() {
+    for (idx, &b) in input.iter().enumerate() {
         match b {
             b'"' => in_quotes = !in_quotes,
             b',' if !in_quotes => {
-                let slice = input[start..idx].trim();
+                let slice = trim_http_ows(&input[start..idx]);
                 if !slice.is_empty() {
                     parts.push(slice);
                 }
@@ -106,7 +134,7 @@ fn split_entity_tag_list(input: &str) -> Vec<&str> {
         }
     }
 
-    let tail = input[start..].trim();
+    let tail = trim_http_ows(&input[start..]);
     if !tail.is_empty() {
         parts.push(tail);
     }
@@ -182,15 +210,43 @@ pub fn xml_response_with_cache_control(
     xml_response_with_etag(xml, etag, request, cache_control)
 }
 
+fn remaining_cache_ttl(expires_at_unix: Option<i64>, configured_ttl: u64) -> u64 {
+    match expires_at_unix {
+        Some(expires_at) => {
+            let now = laravel::now().timestamp().as_second();
+            u64::try_from(expires_at.saturating_sub(now))
+                .unwrap_or(0)
+                .min(configured_ttl)
+        }
+        None => configured_ttl,
+    }
+}
+
+async fn read_cached_sitemap(xml_key: &str) -> Option<CachedSitemapXml> {
+    match cache::get::<CachedSitemapXml>(xml_key).await {
+        Ok(Some(entry)) => Some(entry),
+        Ok(None) => None,
+        Err(err) => {
+            tracing::warn!(
+                cache_key = %xml_key,
+                error = %err,
+                "Failed to read sitemap XML from cache; falling back to rebuild"
+            );
+            None
+        }
+    }
+}
+
 /// Serves a **public** XML sitemap backed by `laravel::cache` (when `ttl_secs > 0` and inside an
 /// active Laravel application context).
 ///
-/// - Stores `(xml, etag)` atomically under a single cache key so conditional `304 Not Modified`
-///   responses can never serve an ETag that diverges from the cached XML body.
+/// - Uses per-cache-key single-flight locking on misses so concurrent requests do not trigger
+///   duplicate rebuilds or stale cache overwrites.
+/// - Stores `(xml, etag, expires_at_unix)` atomically under a single cache key so conditional
+///   `304 Not Modified` responses never diverge from the cached body and HTTP `max-age` reflects
+///   the remaining application-cache lifetime rather than doubling staleness.
 /// - On a cache hit, returns `304 Not Modified` or `200 OK` without invoking `build` or
 ///   re-hashing.
-/// - On a cache miss (or when caching is disabled), runs `build` once and caches `(xml, etag)`
-///   for `ttl_secs`.
 pub async fn cached_xml_response<F, Fut>(
     cache_key: &str,
     request: &Request,
@@ -201,13 +257,12 @@ where
     F: FnOnce() -> Fut,
     Fut: Future<Output = Result<String, SitemapError>>,
 {
-    let cache_control = format_public_cache_control(ttl_secs);
     let use_cache = ttl_secs > 0 && Context::current().is_some();
     let xml_key = format!("sitemaps:xml:{cache_key}");
 
-    if use_cache
-        && let Ok(Some(entry)) = cache::get::<CachedSitemapXml>(&xml_key).await
-    {
+    if use_cache && let Some(entry) = read_cached_sitemap(&xml_key).await {
+        let remaining = remaining_cache_ttl(entry.expires_at_unix, ttl_secs);
+        let cache_control = format_public_cache_control(remaining);
         return Ok(xml_response_with_etag(
             entry.xml,
             entry.etag,
@@ -216,20 +271,97 @@ where
         ));
     }
 
-    let xml = build().await?;
-    let etag = compute_etag(xml.as_bytes());
-
     if use_cache {
-        let ttl = Duration::from_secs(ttl_secs);
-        let entry = CachedSitemapXml {
-            xml: xml.clone(),
-            etag: etag.clone(),
+        let lock_key = format!("sitemaps:lock:{cache_key}");
+        let mut build_opt = Some(build);
+        let mut build_err: Option<SitemapError> = None;
+
+        let lock_result = match cache::lock(&lock_key, Duration::from_secs(SINGLE_FLIGHT_LOCK_TTL_SECS)) {
+            Ok(lock) => {
+                lock.between_attempts(Duration::from_millis(SINGLE_FLIGHT_POLL_INTERVAL_MS))
+                    .block(Duration::from_secs(SINGLE_FLIGHT_LOCK_WAIT_SECS))
+                    .get(|| async {
+                        if let Some(entry) = read_cached_sitemap(&xml_key).await {
+                            let remaining = remaining_cache_ttl(entry.expires_at_unix, ttl_secs);
+                            return Ok(Some((entry.xml, entry.etag, remaining)));
+                        }
+
+                        let builder = build_opt.take().expect("single-flight closure runs once");
+                        let xml = match builder().await {
+                            Ok(xml) => xml,
+                            Err(err) => {
+                                build_err = Some(err);
+                                return Ok(None);
+                            }
+                        };
+                        let etag = compute_etag(xml.as_bytes());
+                        let now = laravel::now().timestamp().as_second();
+                        let expires_at_unix = Some(
+                            now.saturating_add(i64::try_from(ttl_secs).unwrap_or(i64::MAX)),
+                        );
+                        let entry = CachedSitemapXml {
+                            xml: xml.clone(),
+                            etag: etag.clone(),
+                            expires_at_unix,
+                        };
+                        if let Err(err) =
+                            cache::put(&xml_key, entry, Duration::from_secs(ttl_secs)).await
+                        {
+                            tracing::warn!(
+                                cache_key = %xml_key,
+                                error = %err,
+                                "Failed to cache sitemap XML"
+                            );
+                        }
+                        Ok(Some((xml, etag, ttl_secs)))
+                    })
+                    .await
+            }
+            Err(err) => Err(err),
         };
-        if let Err(err) = cache::put(&xml_key, entry, ttl).await {
-            tracing::warn!(cache_key = %xml_key, error = %err, "Failed to cache sitemap XML");
+
+        match lock_result {
+            Ok(Some((xml, etag, remaining))) => {
+                let cache_control = format_public_cache_control(remaining);
+                return Ok(xml_response_with_etag(xml, etag, request, &cache_control));
+            }
+            Ok(None) => {
+                if let Some(err) = build_err {
+                    return Err(err);
+                }
+            }
+            Err(err) => {
+                tracing::warn!(
+                    cache_key = %xml_key,
+                    error = %err,
+                    "Failed to acquire sitemap single-flight lock; falling back"
+                );
+                if let Some(entry) = read_cached_sitemap(&xml_key).await {
+                    let remaining = remaining_cache_ttl(entry.expires_at_unix, ttl_secs);
+                    let cache_control = format_public_cache_control(remaining);
+                    return Ok(xml_response_with_etag(
+                        entry.xml,
+                        entry.etag,
+                        request,
+                        &cache_control,
+                    ));
+                }
+            }
         }
+
+        if let Some(builder) = build_opt {
+            let xml = builder().await?;
+            let etag = compute_etag(xml.as_bytes());
+            let cache_control = format_public_cache_control(ttl_secs);
+            return Ok(xml_response_with_etag(xml, etag, request, &cache_control));
+        }
+
+        unreachable!("either single-flight closure succeeded/errored or fallback ran");
     }
 
+    let xml = build().await?;
+    let etag = compute_etag(xml.as_bytes());
+    let cache_control = format_public_cache_control(ttl_secs);
     Ok(xml_response_with_etag(xml, etag, request, &cache_control))
 }
 
@@ -254,6 +386,11 @@ fn validate_robots_directive_value<'a>(
     if trimmed.is_empty() {
         return Err(SitemapError::InvalidInput(format!(
             "robots.txt {kind} rule must not be empty"
+        )));
+    }
+    if !trimmed.starts_with('/') {
+        return Err(SitemapError::InvalidInput(format!(
+            "robots.txt {kind} rule must start with '/'"
         )));
     }
     Ok(trimmed)
@@ -300,11 +437,23 @@ fn validate_robots_sitemap_url(raw: &str) -> Result<String, SitemapError> {
     Ok(parsed.to_string())
 }
 
+fn push_robots_line(body: &mut String, line: &str, max_bytes: usize) -> Result<(), SitemapError> {
+    let next_len = body.len().saturating_add(line.len());
+    if next_len > max_bytes {
+        return Err(SitemapError::InvalidInput(format!(
+            "robots.txt size of {next_len} bytes exceeds maximum of {max_bytes} bytes"
+        )));
+    }
+    body.push_str(line);
+    Ok(())
+}
+
 /// Strictly validates all directives and optional `sitemap_url`, then builds a `robots.txt` HTTP
 /// response (`text/plain; charset=utf-8`) with explicit `Cache-Control: public, max-age={max_age_secs}`.
 ///
-/// Rejects CR/LF, NUL, other control characters, `#` comment characters, empty rules, and invalid
-/// or non-`http(s)` `sitemap_url` values instead of silently stripping and concatenating text.
+/// Rejects CR/LF, NUL, other control characters, `#` comment characters, empty or non-`/` rules,
+/// invalid or non-`http(s)` `sitemap_url` values, and documents exceeding [`MAX_ROBOTS_TXT_BYTES`]
+/// (500 KiB).
 pub fn try_robots_txt_response(
     allow: &[&str],
     disallow: &[&str],
@@ -315,17 +464,20 @@ pub fn try_robots_txt_response(
 
     for rule in allow {
         let valid = validate_robots_directive_value("Allow", rule)?;
-        let _ = writeln!(body, "Allow: {valid}");
+        let line = format!("Allow: {valid}\n");
+        push_robots_line(&mut body, &line, MAX_ROBOTS_TXT_BYTES)?;
     }
 
     for rule in disallow {
         let valid = validate_robots_directive_value("Disallow", rule)?;
-        let _ = writeln!(body, "Disallow: {valid}");
+        let line = format!("Disallow: {valid}\n");
+        push_robots_line(&mut body, &line, MAX_ROBOTS_TXT_BYTES)?;
     }
 
     if let Some(url) = sitemap_url {
         let valid_url = validate_robots_sitemap_url(url)?;
-        let _ = writeln!(body, "\nSitemap: {valid_url}");
+        let line = format!("\nSitemap: {valid_url}\n");
+        push_robots_line(&mut body, &line, MAX_ROBOTS_TXT_BYTES)?;
     }
 
     Ok(Response::new(body)
@@ -373,15 +525,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rfc9110_etag_matching_handles_quoted_commas_multiple_headers_and_case_sensitive_weak() {
-        assert!(etag_headers_match(&["\"a,b\", \"c,d\""], "\"c,d\""));
-        assert!(!etag_headers_match(&["\"a,b\""], "\"a\""));
-        assert!(etag_headers_match(&["W/\"abc\""], "\"abc\""));
-        assert!(etag_headers_match(&["\"abc\""], "W/\"abc\""));
-        assert!(!etag_headers_match(&["w/\"abc\""], "\"abc\""));
-        assert!(etag_headers_match(&["*"], "\"abc\""));
-        assert!(!etag_headers_match(&["\"x\", *"], "\"abc\""));
-        assert!(etag_headers_match(&["\"first\"", "\"second\""], "\"second\""));
-        assert!(!etag_headers_match(&["abc"], "\"abc\""));
+    fn rfc9110_etag_matching_handles_quoted_commas_obs_text_multiple_headers_and_weak() {
+        assert!(etag_headers_match_bytes(&[b"\"a,b\", \"c,d\""], b"\"c,d\""));
+        assert!(!etag_headers_match_bytes(&[b"\"a,b\""], b"\"a\""));
+        assert!(etag_headers_match_bytes(&[b"W/\"abc\""], b"\"abc\""));
+        assert!(etag_headers_match_bytes(&[b"\"abc\""], b"W/\"abc\""));
+        assert!(!etag_headers_match_bytes(&[b"w/\"abc\""], b"\"abc\""));
+        assert!(etag_headers_match_bytes(&[b"*"], b"\"abc\""));
+        assert!(!etag_headers_match_bytes(&[b"\"x\", *"], b"\"abc\""));
+        assert!(etag_headers_match_bytes(
+            &[b"\"first\"", b"\"second\""],
+            b"\"second\""
+        ));
+        assert!(!etag_headers_match_bytes(&[b"abc"], b"\"abc\""));
+
+        // Non-ASCII obs-text opaque tag alongside an ASCII matching tag must NOT discard the header.
+        let obs_header: &[u8] = b"\"v\x80\xff\", \"abc\"";
+        assert!(etag_headers_match_bytes(&[obs_header], b"\"abc\""));
+        assert!(etag_headers_match_bytes(&[obs_header], b"\"v\x80\xff\""));
     }
 }
